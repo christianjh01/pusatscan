@@ -1,0 +1,53 @@
+name: "Keepalive Ping DB 2 (Tiap 2 Menit + Auto-Orchestrator Forex #1)"
+
+on:
+  schedule:
+    # Jaring pengaman darurat (Self-Chaining Relay 5 jam menjaga koneksi 24/7 tanpa celah)
+    - cron: '9,39 * * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: keepalive-db2-2m
+  cancel-in-progress: false
+
+jobs:
+  ping-db2:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: christianjh01/pusatscan-core
+          ref: main
+          token: ${{ secrets.CORE_REPO_TOKEN }}
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Ping DB 2 tiap 2 menit + Auto-Trigger Forex Worker #1
+        env:
+          KEEPALIVE_TARGET: DB2
+          KEEPALIVE_SOURCE: github_pusatscan_db2_2m
+          KEEPALIVE_INTERVAL_SECONDS: '120'
+          KEEPALIVE_LOOP_MINUTES: '300'
+          KEEPALIVE_SELF_CHAIN_WORKFLOW: keepalive-db2.yml
+          ORCHESTRATE_MODE: forex
+          ORCHESTRATE_WORKFLOW: forex-worker-1-screener.yml
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_REPO_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
+          FOREX_LIVE_SUPABASE_URL: ${{ secrets.FOREX_LIVE_SUPABASE_URL }}
+          FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY }}
+        run: node scripts/keepalive-db.mjs
+      - name: Fallback Self-Chain Relay
+        if: always() && !cancelled()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
+        run: |
+          if [ ! -f /tmp/keepalive_chained.flag ]; then
+            curl -sf -X POST               -H "Authorization: Bearer ${GH_TOKEN}"               -H "Accept: application/vnd.github+json"               "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/keepalive-db2.yml/dispatches"               -d '{"ref":"main"}' ||             curl -sf -X POST               -H "Authorization: Bearer ${CORE_TOKEN}"               -H "Accept: application/vnd.github+json"               "https://api.github.com/repos/${GITHUB_REPOSITORY}/actions/workflows/keepalive-db2.yml/dispatches"               -d '{"ref":"main"}' || true
+          fi

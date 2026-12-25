@@ -1,0 +1,144 @@
+name: "Forex Worker #1 — Cloud Screener 24/5 (Group A & B · MT5 MIFX)"
+
+on:
+  schedule:
+    # Cadangan redundant Minggu malam (22:00-23:40 WIB) + Senin-Jumat (pemicu utama: Keepalive DB 2 Orchestrator & Self-Chain)
+    - cron: '0,30 15 * * 0'
+    - cron: '0,20,40 16 * * 0'
+    - cron: '17,47 * * * 1-4'
+    - cron: '17,47 0-16 * * 5'
+  workflow_dispatch:
+    inputs:
+      once_mode:
+        description: 'Jalankan 1 siklus penuh lalu keluar (untuk tes cepat)'
+        required: false
+        default: 'false'
+        type: boolean
+      skip_watchdog:
+        description: 'Lewati Zero-Movement & Weekend Guard (untuk tes akhir pekan/libur)'
+        required: false
+        default: 'false'
+        type: boolean
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: forex-worker-1-pusatscan
+  cancel-in-progress: false
+
+jobs:
+  forex-screener-24x5:
+    runs-on: windows-latest
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          repository: christianjh01/pusatscan-core
+          ref: main
+          token: ${{ secrets.CORE_REPO_TOKEN }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: worker_forex/requirements-cloud.txt
+      - name: Install dependencies
+        run: pip install -r worker_forex/requirements-cloud.txt
+      - name: Cache MT5 MIFX Terminal
+        id: cache-mt5
+        uses: actions/cache@v4
+        with:
+          path: C:\MT5_MIFX
+          key: mt5-mifx-terminal-v1
+      - name: Install MT5 MIFX Terminal (if not cached)
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\MT5_MIFX\terminal64.exe") {
+            Write-Host "[MT5] Using cached C:\MT5_MIFX\terminal64.exe"
+            exit 0
+          }
+          $installer = "$env:RUNNER_TEMP\monex5setup.exe"
+          Write-Host "[MT5] Downloading official MIFX (Monex) MT5 installer..."
+          Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/pt.monex.investindo/mt5/monex5setup.exe" -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList "/auto"
+          $found = $null
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 2
+            foreach ($cand in @("C:\Program Files\Monex Trader\terminal64.exe", "C:\Program Files\MetaTrader 5\terminal64.exe")) {
+              if (Test-Path $cand) {
+                $sz = (Get-Item $cand).Length
+                if ($sz -gt 10000000) { $found = Split-Path $cand -Parent; break }
+              }
+            }
+            if ($found) { break }
+          }
+          if ($found) {
+            Start-Sleep -Seconds 5
+            Get-Process terminal64, monex5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            New-Item -ItemType Directory -Force -Path "C:\MT5_MIFX" | Out-Null
+            Copy-Item -Path "$found\*" -Destination "C:\MT5_MIFX" -Recurse -Force
+            Write-Host "[MT5] Installed & staged to C:\MT5_MIFX (from $found)"
+          } else {
+            Write-Host "::warning::[MT5] Installer did not finish in time; worker will auto-fallback to Yahoo Finance."
+          }
+      - name: Run Forex Worker #1 (Senin 00:00 - Jumat 23:59 WIB)
+        shell: pwsh
+        env:
+          FOREX_LIVE_SUPABASE_URL: ${{ secrets.FOREX_LIVE_SUPABASE_URL }}
+          FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY }}
+          FOREX_CANDLES_SUPABASE_URL: ${{ secrets.FOREX_CANDLES_SUPABASE_URL }}
+          FOREX_CANDLES_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.FOREX_CANDLES_SUPABASE_SERVICE_ROLE_KEY }}
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          MT5_TERMINAL_PATH: C:\MT5_MIFX\terminal64.exe
+          FOREX_DATA_SOURCE: mt5_with_yahoo_fallback
+          MT5_DEMO_AUTO_ORDER: "true"
+          FOREX_DEMO_MICRO: "true"
+          FOREX_DEMO_TARGET_CAPACITY: "900"
+          FOREX_DEMO_MAX_LOT: "0.03"
+          FOREX_DEMO_MAX_RISK_USD: "25"
+          FOREX_DEMO_TP_TARGET: "tp2"
+          FOREX_DEMO_MAX_ORDERS_PER_CYCLE: "3"
+          FOREX_DEMO_ORDER_COOLDOWN_SEC: "1.0"
+          FOREX_DEMO_MAX_OPEN_POSITIONS: "12"
+          FOREX_BASE_RISK_PCT: "1.0"
+          FOREX_MAX_LOT_CAP: "none"
+          FOREX_STOP_REASON_FILE: ${{ runner.temp }}\forex_stop_reason
+          ONCE_MODE: ${{ inputs.once_mode }}
+          SKIP_WATCHDOG: ${{ inputs.skip_watchdog }}
+        run: |
+          Remove-Item -Path $env:FOREX_STOP_REASON_FILE -Force -ErrorAction SilentlyContinue
+          $argsList = @("worker_forex/cloud_runner.py", "--mode", "pusatscan", "--max-minutes", "330")
+          if ($env:ONCE_MODE -eq "true") { $argsList += "--once" }
+          if ($env:SKIP_WATCHDOG -eq "true") { $argsList += "--skip-watchdog" }
+          python @argsList
+      - name: Self-Chain Next 24/5 Session
+        if: always() && !cancelled() && inputs.once_mode != true
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          CORE_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
+          FOREX_STOP_REASON_FILE: ${{ runner.temp }}\forex_stop_reason
+        run: |
+          $reason = if (Test-Path $env:FOREX_STOP_REASON_FILE) { (Get-Content $env:FOREX_STOP_REASON_FILE -Raw).Trim() } else { "RELAY_NEXT" }
+          Write-Host "Stop reason: $reason"
+          if ($reason -in @("WEEKEND_OFF", "HOLIDAY_STANDBY", "ONCE_DONE")) {
+            Write-Host "Clean stop ($reason) -> skip self-chain."
+            exit 0
+          }
+          $url = "https://api.github.com/repos/$env:GITHUB_REPOSITORY/actions/workflows/forex-worker-1-screener.yml/dispatches"
+          $body = '{"ref":"main"}'
+          foreach ($tok in @($env:GH_TOKEN, $env:CORE_TOKEN)) {
+            if (-not $tok) { continue }
+            try {
+              Invoke-RestMethod -Method Post -Uri $url -Headers @{ Authorization = "Bearer $tok"; Accept = "application/vnd.github+json" } -Body $body -ContentType "application/json"
+              Write-Host "Self-chain dispatched."
+              break
+            } catch {
+              Write-Host "Dispatch attempt failed: $($_.Exception.Message)"
+            }
+          }
