@@ -1,0 +1,521 @@
+name: "Forex Fast Worker (fast_lane · 24/5 Always-On Hardened + Self-Chain Relay)"
+
+on:
+  push:
+    paths-ignore:
+      - ".core-version"
+      - ".runner-keepalive"
+  workflow_dispatch:
+    inputs:
+      force_restart:
+        description: "Force restart active session ('true' = restart immediately, 'false' = self-chain/safe)"
+        required: false
+        default: "true"
+        type: string
+      ignore_market_hours:
+        description: "Abaikan gerbang jam pasar NY (hanya uji manual)"
+        required: false
+        default: false
+        type: boolean
+      dry_run:
+        description: "Mode simulasi tanpa ubah ledger / antrean"
+        required: false
+        default: false
+        type: boolean
+      session_minutes:
+        description: "Durasi sesi always-on dalam menit (default 300 = 5 jam; 0 = single cycle)"
+        required: false
+        default: "300"
+        type: string
+  schedule:
+    # Redundant 24/5 watchdog setiap 30 menit (Sun-Fri UTC):
+    # Jika sesi 5 jam sedang berjalan sehat, concurrency (cancel-in-progress=false untuk schedule) menjaga tidak dobel.
+    # Jika sesi sempat putus/mati saat pasar NY buka, watchdog otomatis membangkitkan kembali.
+    - cron: "5,35 * * * 0-5"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: forex-fast-always-on
+  # Paksa hentikan worker lama saat push kode atau workflow_dispatch(force_restart!='false');
+  # jangan ganggu sesi sehat saat Self-Chain Relay (force_restart='false') atau cron watchdog menyala.
+  cancel-in-progress: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.force_restart != 'false') }}
+
+jobs:
+  fast_worker:
+    name: Fast Lane 24/5 Always-On Worker (VPS_ONLY Ready Queue + VPS Watchdog + Mutual Watchdog)
+    if: vars.FOREX_WORKER_ROLE == 'fast' || (vars.FOREX_WORKER_ROLE == '' && github.repository == 'christianjh01/pusatscan')
+    runs-on: ${{ vars.FOREX_RUNNER_OS || 'windows-latest' }}
+    timeout-minutes: 330
+    steps:
+      - name: Market-Hours Pre-Gate (NY DST-Aware) & Record Session Start
+        id: market_gate
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          IGNORE_MARKET_HOURS: ${{ inputs.ignore_market_hours || false }}
+        run: |
+          set -euo pipefail
+
+          SESSION_START_EPOCH=$(date +%s)
+          echo "SESSION_START_EPOCH=${SESSION_START_EPOCH}" >> "$GITHUB_ENV"
+          echo "session_start_epoch=${SESSION_START_EPOCH}" >> "$GITHUB_OUTPUT"
+
+          # DST-aware America/New_York market hours gate:
+          # Open Sun 17:00 NY -> Fri 17:15 NY (15m grace for Friday close candle & recap).
+          # Closed Sat, Dec 25, Jan 1.
+          NY_TZ_ABBR=$(TZ=America/New_York date '+%Z' 2>/dev/null || echo "")
+          if [ "$NY_TZ_ABBR" = "EST" ] || [ "$NY_TZ_ABBR" = "EDT" ]; then
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(TZ=America/New_York date '+%Y %u %H%M%S %m-%d')"
+          else
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(powershell.exe -NoProfile -Command '$ny=[System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow,"Eastern Standard Time"); $dow=[int]$ny.DayOfWeek; if($dow -eq 0){$dow=7}; "{0} {1} {2:D2}{3:D2}{4:D2} {5:D2}-{6:D2}" -f $ny.Year,$dow,$ny.Hour,$ny.Minute,$ny.Second,$ny.Month,$ny.Day' | tr -d '\r')"
+          fi
+
+          # Good Friday Computus (Meeus/Jones/Butcher) — pure Bash arithmetic, zero external files
+          _Y="$NY_YEAR"
+          _a=$((_Y % 19)); _b=$((_Y / 100)); _c=$((_Y % 100))
+          _d=$((_b / 4)); _e=$((_b % 4)); _f=$(((_b + 8) / 25)); _g=$(((_b - _f + 1) / 3))
+          _h=$(((19*_a + _b - _d - _g + 15) % 30)); _i=$((_c / 4)); _k=$((_c % 4))
+          _l=$(((32 + 2*_e + 2*_i - _h - _k) % 7)); _m=$(((_a + 11*_h + 22*_l) / 451))
+          _em=$(((_h + _l - 7*_m + 114) / 31)); _ed=$((((_h + _l - 7*_m + 114) % 31) + 1))
+          if [ "$_ed" -gt 2 ]; then GF_MD=$(printf '%02d-%02d' "$_em" "$((_ed - 2))"); else GF_MD=$(printf '%02d-%02d' 3 "$((29 + _ed))"); fi
+
+          MARKET_OPEN="true"
+          if [ "$NY_MD" = "12-25" ] || [ "$NY_MD" = "01-01" ] || [ "$NY_MD" = "$GF_MD" ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-24" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-31" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 6 ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 7 ] && (( 10#$NY_HHMMSS < 170000 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 5 ] && (( 10#$NY_HHMMSS > 171500 )); then
+            MARKET_OPEN="false"
+          fi
+
+          SHOULD_RUN="$MARKET_OPEN"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ] && [ "$IGNORE_MARKET_HOURS" = "true" ]; then
+            SHOULD_RUN="true"
+          fi
+
+          echo "market_open=${MARKET_OPEN} should_run=${SHOULD_RUN} ny_dow=${NY_DOW} ny_hhmmss=${NY_HHMMSS} start_epoch=${SESSION_START_EPOCH} mode=always_on_24x5_hardened"
+          echo "market_open=${MARKET_OPEN}" >> "$GITHUB_OUTPUT"
+          echo "should_run=${SHOULD_RUN}" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout Private Core (pusatscan-core)
+        if: steps.market_gate.outputs.should_run == 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ vars.FOREX_CORE_REPO || 'christianjh01/pusatscan-core' }}
+          ref: main
+          token: ${{ secrets.CORE_REPO_TOKEN }}
+
+      - name: Capture Core SHA for Heartbeat Telemetry
+        if: steps.market_gate.outputs.should_run == 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          CORE_SHA=$(git rev-parse HEAD 2>/dev/null || echo "unknown")
+          echo "CORE_SHA=${CORE_SHA}" >> "$GITHUB_ENV"
+          echo "core_sha=${CORE_SHA:0:12}"
+
+      - name: Set up Python
+        if: steps.market_gate.outputs.should_run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: worker_forex/requirements-cloud.txt
+
+      - name: Install Dependencies
+        if: steps.market_gate.outputs.should_run == 'true'
+        shell: bash
+        run: pip install -r worker_forex/requirements-cloud.txt
+
+      - name: Cache MT5 MIFX Terminal
+        if: steps.market_gate.outputs.should_run == 'true' && runner.os == 'Windows'
+        id: cache-mt5
+        uses: actions/cache@v4
+        with:
+          path: C:\MT5_MIFX
+          key: mt5-mifx-terminal-v1
+
+      - name: Install MT5 MIFX Terminal (if not cached)
+        if: steps.market_gate.outputs.should_run == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (Test-Path "C:\MT5_MIFX\terminal64.exe") {
+            Write-Host "[MT5] Using cached C:\MT5_MIFX\terminal64.exe"
+            exit 0
+          }
+          $installer = "$env:RUNNER_TEMP\monex5setup.exe"
+          Write-Host "[MT5] Downloading official MIFX (Monex) MT5 installer..."
+          Invoke-WebRequest -Uri "https://download.mql5.com/cdn/web/pt.monex.investindo/mt5/monex5setup.exe" -OutFile $installer -UseBasicParsing
+          Start-Process -FilePath $installer -ArgumentList "/auto"
+          $found = $null
+          for ($i = 0; $i -lt 90; $i++) {
+            Start-Sleep -Seconds 2
+            foreach ($cand in @("C:\Program Files\Monex Trader\terminal64.exe", "C:\Program Files\MetaTrader 5\terminal64.exe")) {
+              if (Test-Path $cand) {
+                $sz = (Get-Item $cand).Length
+                if ($sz -gt 10000000) { $found = Split-Path $cand -Parent; break }
+              }
+            }
+            if ($found) { break }
+          }
+          if ($found) {
+            Start-Sleep -Seconds 5
+            Get-Process terminal64, monex5setup -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+            Start-Sleep -Seconds 2
+            New-Item -ItemType Directory -Force -Path "C:\MT5_MIFX" | Out-Null
+            Copy-Item -Path "$found\*" -Destination "C:\MT5_MIFX" -Recurse -Force
+            Write-Host "[MT5] Installed & staged to C:\MT5_MIFX"
+          } else {
+            throw "[MT5] Installer did not finish; MT5 worker cannot start without terminal64.exe."
+          }
+
+      - name: Verify MT5 Terminal and Python Binding
+        if: steps.market_gate.outputs.should_run == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          if (!(Test-Path "C:\MT5_MIFX\terminal64.exe")) { throw "MT5 terminal missing at C:\MT5_MIFX\terminal64.exe" }
+          python -c "import MetaTrader5 as mt5; print('MetaTrader5 Python binding:', mt5.__version__)"
+
+      - name: Launch MT5 Terminal (Demo Data Feed Only — No Direct Live Order Send)
+        if: steps.market_gate.outputs.should_run == 'true' && runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process -FilePath "C:\MT5_MIFX\terminal64.exe"
+          Start-Sleep -Seconds 6
+          Write-Host "[MT5] Launched terminal64.exe (GitHub Fast Lane · Demo Feed)"
+
+      - name: Run Fast Lane Worker (24/5 Continuous Session — 300m)
+        if: steps.market_gate.outputs.should_run == 'true'
+        shell: bash
+        env:
+          FOREX_LIVE_SUPABASE_URL: ${{ secrets.FOREX_LIVE_SUPABASE_URL }}
+          FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY }}
+          FOREX_CANDLES_SUPABASE_URL: ${{ secrets.FOREX_CANDLES_SUPABASE_URL }}
+          FOREX_CANDLES_SUPABASE_SERVICE_ROLE_KEY: ${{ secrets.FOREX_CANDLES_SUPABASE_SERVICE_ROLE_KEY }}
+          MT5_LOGIN: ${{ secrets.MT5_LOGIN }}
+          MT5_PASSWORD: ${{ secrets.MT5_PASSWORD }}
+          MT5_SERVER: ${{ secrets.MT5_SERVER }}
+          MT5_TERMINAL_PATH: C:\MT5_MIFX\terminal64.exe
+          FOREX_EXECUTION_MODE: ${{ secrets.FOREX_EXECUTION_MODE || vars.FOREX_EXECUTION_MODE || 'VPS_ONLY' }}
+          MT5_ALLOW_LIVE_ORDER_SEND: ${{ secrets.MT5_ALLOW_LIVE_ORDER_SEND || vars.MT5_ALLOW_LIVE_ORDER_SEND || 'false' }}
+          VPS_HEARTBEAT_STALE_MINUTES: ${{ secrets.VPS_HEARTBEAT_STALE_MINUTES || vars.VPS_HEARTBEAT_STALE_MINUTES || '10' }}
+          GH_WORKFLOW_PAT: ${{ secrets.GH_WORKFLOW_PAT }}
+          DISCOVERY_WORKFLOW_PAT: ${{ secrets.DISCOVERY_WORKFLOW_PAT }}
+          CORE_REPO_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
+          FAST_REPO: ${{ vars.FAST_REPO || secrets.FAST_REPO || 'christianjh01/pusatscan' }}
+          DISCOVERY_REPO: ${{ vars.DISCOVERY_REPO || 'anakbakti70-byte/scan3' }}
+          CORE_SHA: ${{ env.CORE_SHA }}
+          FOREX_STRATEGY: "miner"
+          FOREX_WORKER_ROLE: "fast"
+          FOREX_LANE: "fast"
+          AUTO_TRADE_DIRECTIONS: "BUY"
+          MT5_DEMO_AUTO_ORDER: "true"
+          FOREX_EXTRA_SYMBOLS: ${{ vars.FOREX_EXTRA_SYMBOLS || '' }}
+          FOREX_EXCLUDE_SYMBOLS: ${{ vars.FOREX_EXCLUDE_SYMBOLS || '' }}
+          MIN_U1_RR_RATIO: "0.0"
+          FOREX_MINER_EXEC_TF: "1H"
+          FOREX_MINER_ALLOWED_SYMBOLS: "*"
+          FOREX_MINER_EXCLUDE_INDICES_ENERGY: "true"
+          FOREX_ROLLING_WINDOW_1D: "250"
+          FOREX_ROLLING_WINDOW_4H: "300"
+          FOREX_ROLLING_WINDOW_1H: "300"
+          ALLOW_COUNTER_1D_TRADE: "false"
+          REQUIRE_STRICT_TIME_GATE: "false"
+          FOREX_BASE_RISK_PCT: "1.25"
+          FOREX_SPREAD_SPIKE_MULT: "2.0"
+          FOREX_MINER_MAX_COST_RATIO_FX: "0.15"
+          FOREX_VOL_SPIKE_ATR_MULT: "2.5"
+          FOREX_VOL_SPIKE_COOLDOWN_BARS: "3"
+          FOREX_MAX_CURRENCY_EXPOSURE: "2"
+          FOREX_MINER_ENTRY_EXPIRE_BARS: "6"
+          FOREX_DAILY_DD_LIMIT_PCT: "3.0"
+          FOREX_MAX_DD_LIMIT_PCT: "15.0"
+          FOREX_COMMISSION_PER_LOT_USD: "6.0"
+          DEMO_INITIAL_BALANCE: "10000"
+          FOREX_TELEGRAM_ENABLED: ${{ secrets.FOREX_TELEGRAM_ENABLED }}
+          FOREX_TELEGRAM_BOT_TOKEN: ${{ secrets.FOREX_TELEGRAM_BOT_TOKEN }}
+          FOREX_TELEGRAM_CHAT_ID: ${{ secrets.FOREX_TELEGRAM_CHAT_ID }}
+          FOREX_TELEGRAM_AUTOBUY_ENABLED: ${{ secrets.FOREX_TELEGRAM_AUTOBUY_ENABLED }}
+          FOREX_TELEGRAM_AUTOBUY_BOT_TOKEN: ${{ secrets.FOREX_TELEGRAM_AUTOBUY_BOT_TOKEN }}
+          FOREX_TELEGRAM_AUTOBUY_CHAT_ID: ${{ secrets.FOREX_TELEGRAM_AUTOBUY_CHAT_ID }}
+          TELEGRAM_ENABLED3: ${{ secrets.TELEGRAM_ENABLED3 }}
+          TELEGRAM_BOT_TOKEN3: ${{ secrets.TELEGRAM_BOT_TOKEN3 }}
+          TELEGRAM_CHAT_ID3: ${{ secrets.TELEGRAM_CHAT_ID3 }}
+          TELEGRAM_ENABLED4: ${{ secrets.TELEGRAM_ENABLED4 }}
+          TELEGRAM_BOT_TOKEN4: ${{ secrets.TELEGRAM_BOT_TOKEN4 }}
+          TELEGRAM_CHAT_ID4: ${{ secrets.TELEGRAM_CHAT_ID4 }}
+          FOREX_TELEGRAM_MAX_REPORT_AGE_DAYS: "0"
+          FOREX_MAX_LOT_CAP: "none"
+          MT5_TICK_GROUP_SIZE: "10"
+          FOREX_FAST_CYCLE_SECONDS: "60"
+          GITHUB_RUN_ID: ${{ github.run_id }}
+          SESSION_MINUTES: ${{ inputs.session_minutes || '300' }}
+          IGNORE_MARKET_HOURS: ${{ inputs.ignore_market_hours || false }}
+          DRY_RUN: ${{ inputs.dry_run || false }}
+        run: |
+          set -euo pipefail
+          ARGS=(worker_forex/cloud_runner.py --lane fast --session-minutes "${SESSION_MINUTES}")
+          if [ "${IGNORE_MARKET_HOURS}" = "true" ]; then
+            ARGS+=(--ignore-market-hours)
+          fi
+          if [ "${DRY_RUN}" = "true" ]; then
+            ARGS+=(--dry-run)
+          fi
+          python "${ARGS[@]}"
+
+      - name: Mutual Watchdog Keep-Alive ONLY for Discovery Lane (Never Auto-Disable)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          SUPABASE_URL: ${{ secrets.FOREX_LIVE_SUPABASE_URL }}
+          SUPABASE_KEY: ${{ secrets.FOREX_LIVE_SUPABASE_SERVICE_ROLE_KEY }}
+          DISCOVERY_REPO: ${{ vars.DISCOVERY_REPO || 'anakbakti70-byte/scan3' }}
+          DISCOVERY_WORKFLOW_PAT: ${{ secrets.DISCOVERY_WORKFLOW_PAT }}
+          DISCOVERY_WORKFLOW_FILE: "forex-discovery-worker.yml"
+          TICK_STALE_LIMIT_MIN: "20"
+          SYNC_STALE_LIMIT_MIN: "75"
+          MIN_BOOT_GRACE_MIN: "15"
+        run: |
+          set -euo pipefail
+
+          NY_TZ_ABBR=$(TZ=America/New_York date '+%Z' 2>/dev/null || echo "")
+          if [ "$NY_TZ_ABBR" = "EST" ] || [ "$NY_TZ_ABBR" = "EDT" ]; then
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(TZ=America/New_York date '+%Y %u %H%M%S %m-%d')"
+          else
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(powershell.exe -NoProfile -Command '$ny=[System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow,"Eastern Standard Time"); $dow=[int]$ny.DayOfWeek; if($dow -eq 0){$dow=7}; "{0} {1} {2:D2}{3:D2}{4:D2} {5:D2}-{6:D2}" -f $ny.Year,$dow,$ny.Hour,$ny.Minute,$ny.Second,$ny.Month,$ny.Day' | tr -d '\r')"
+          fi
+
+          # Good Friday Computus (Meeus/Jones/Butcher) — pure Bash arithmetic, zero external files
+          _Y="$NY_YEAR"
+          _a=$((_Y % 19)); _b=$((_Y / 100)); _c=$((_Y % 100))
+          _d=$((_b / 4)); _e=$((_b % 4)); _f=$(((_b + 8) / 25)); _g=$(((_b - _f + 1) / 3))
+          _h=$(((19*_a + _b - _d - _g + 15) % 30)); _i=$((_c / 4)); _k=$((_c % 4))
+          _l=$(((32 + 2*_e + 2*_i - _h - _k) % 7)); _m=$(((_a + 11*_h + 22*_l) / 451))
+          _em=$(((_h + _l - 7*_m + 114) / 31)); _ed=$((((_h + _l - 7*_m + 114) % 31) + 1))
+          if [ "$_ed" -gt 2 ]; then GF_MD=$(printf '%02d-%02d' "$_em" "$((_ed - 2))"); else GF_MD=$(printf '%02d-%02d' 3 "$((29 + _ed))"); fi
+
+          MARKET_OPEN="true"
+          if [ "$NY_MD" = "12-25" ] || [ "$NY_MD" = "01-01" ] || [ "$NY_MD" = "$GF_MD" ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-24" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-31" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 6 ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 7 ] && (( 10#$NY_HHMMSS < 170000 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 5 ] && (( 10#$NY_HHMMSS > 171500 )); then
+            MARKET_OPEN="false"
+          fi
+
+          if [ -z "${DISCOVERY_WORKFLOW_PAT:-}" ] || [ "$MARKET_OPEN" != "true" ]; then
+            echo "watchdog_discovery=skipped market_open=${MARKET_OPEN}"
+            exit 0
+          fi
+
+          WF_RESP=$(curl -sS --max-time 20 -w "\n%{http_code}" \
+            -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}" || printf '\n000')
+          WF_CODE=$(printf '%s\n' "$WF_RESP" | tail -n1)
+          WF_BODY=$(printf '%s\n' "$WF_RESP" | sed '$d')
+          if [ "$WF_CODE" != "200" ]; then
+            echo "watchdog_discovery_error=gh_api_http_${WF_CODE}"
+            exit 0
+          fi
+          DISC_STATE=$(printf '%s' "$WF_BODY" | jq -r '.state // "unknown"')
+
+          if [ "$DISC_STATE" != "active" ]; then
+            EN_CODE=$(curl -sS --max-time 20 -o /dev/null -w "%{http_code}" \
+              -X PUT \
+              -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}/enable" || echo "000")
+            echo "watchdog_discovery_enable=http_${EN_CODE} disc_state=${DISC_STATE}"
+          fi
+
+          IP_RESP=$(curl -sS --max-time 20 -w "\n%{http_code}" \
+            -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}/runs?status=in_progress&per_page=10" || printf '\n000')
+          IP_CODE=$(printf '%s\n' "$IP_RESP" | tail -n1)
+          IP_BODY=$(printf '%s\n' "$IP_RESP" | sed '$d')
+          Q_RESP=$(curl -sS --max-time 20 -w "\n%{http_code}" \
+            -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}/runs?status=queued&per_page=10" || printf '\n000')
+          Q_CODE=$(printf '%s\n' "$Q_RESP" | tail -n1)
+          Q_BODY=$(printf '%s\n' "$Q_RESP" | sed '$d')
+          if [ "$IP_CODE" != "200" ] && [ "$Q_CODE" != "200" ]; then
+            echo "watchdog_discovery=runs_lookup_failed"
+            exit 0
+          fi
+
+          IN_PROG_RUNS=0
+          QUEUED_RUNS=0
+          RUN_AGE_MIN=0
+          if [ "$IP_CODE" = "200" ]; then
+            read -r IN_PROG_RUNS RUN_AGE_MIN <<< "$(printf '%s' "$IP_BODY" | jq -r '
+              def parse_ts:
+                if type == "string" and length > 0 then
+                  (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null)
+                else null end;
+              (.workflow_runs // []) as $runs
+              | ($runs | length) as $cnt
+              | ([ $runs[] | (.run_started_at // .created_at) | parse_ts | select(. != null) ] | min // null) as $oldest
+              | (if $oldest == null then 0 else (((now - $oldest) / 60) | floor | if . < 0 then 0 else . end) end) as $age
+              | "\($cnt) \($age)"
+            ' 2>/dev/null || echo "0 0")"
+          fi
+          if [ "$Q_CODE" = "200" ]; then
+            QUEUED_RUNS=$(printf '%s' "$Q_BODY" | jq -r '(.workflow_runs // []) | length' 2>/dev/null || echo "0")
+          fi
+          ACTIVE_RUNS=$((IN_PROG_RUNS + QUEUED_RUNS))
+
+          ACTION="keep_alive_ok"
+          TICK_STALE_MIN=0
+          SYNC_STALE_MIN=0
+          HOLIDAY_QUIET="false"
+
+          if [ "$ACTIVE_RUNS" -eq 0 ]; then
+            DISP_CODE=$(curl -sS --retry 3 --retry-delay 5 --max-time 20 -o /dev/null -w "%{http_code}" \
+              -X POST \
+              -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+              -H "Accept: application/vnd.github+json" \
+              -H "X-GitHub-Api-Version: 2022-11-28" \
+              -H "Content-Type: application/json" \
+              -d '{"ref":"main","inputs":{"force_restart":"false"}}' \
+              "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}/dispatches" || echo "000")
+            ACTION="dispatched_no_active_run_http_${DISP_CODE}"
+          elif [ "$IN_PROG_RUNS" -gt 0 ] && [ "$RUN_AGE_MIN" -ge "$MIN_BOOT_GRACE_MIN" ] && [ -n "${SUPABASE_URL:-}" ] && [ -n "${SUPABASE_KEY:-}" ]; then
+            BASE_URL="${SUPABASE_URL%/}"
+            HB_RESP=$(curl -sS --max-time 15 -w "\n%{http_code}" \
+              -H "apikey: ${SUPABASE_KEY}" \
+              -H "Authorization: Bearer ${SUPABASE_KEY}" \
+              -H "Accept: application/json" \
+              "${BASE_URL}/rest/v1/forex_worker_heartbeat?id=eq.main&select=discovery_last_loop_tick_utc,discovery_last_successful_sync_utc,market_holiday_quiet" || printf '\n000')
+            HB_CODE=$(printf '%s\n' "$HB_RESP" | tail -n1)
+            HB_BODY=$(printf '%s\n' "$HB_RESP" | sed '$d')
+            if [ "$HB_CODE" = "200" ]; then
+              read -r TICK_STALE_MIN SYNC_STALE_MIN HOLIDAY_QUIET <<< "$(printf '%s' "$HB_BODY" | jq -r '
+                def parse_ts:
+                  if type == "string" and length > 0 then
+                    (sub("\\.[0-9]+"; "") | sub("\\+00:00$"; "Z") | try fromdateiso8601 catch null)
+                  else null end;
+                (.[0] // {}) as $row
+                | ($row.discovery_last_loop_tick_utc | parse_ts) as $tick
+                | ($row.discovery_last_successful_sync_utc | parse_ts) as $sync
+                | (if $tick == null then 999 else (((now - $tick) / 60) | floor | if . < 0 then 0 else . end) end) as $tm
+                | (if $sync == null then 999 else (((now - $sync) / 60) | floor | if . < 0 then 0 else . end) end) as $sm
+                | (if $row.market_holiday_quiet == true then "true" else "false" end) as $hq
+                | "\($tm) \($sm) \($hq)"
+              ' 2>/dev/null || echo "0 0 false")"
+            fi
+
+            if [ "$HOLIDAY_QUIET" = "true" ]; then
+              ACTION="holiday_quiet_ok"
+            elif [ "$TICK_STALE_MIN" -gt "$TICK_STALE_LIMIT_MIN" ] || [ "$SYNC_STALE_MIN" -gt "$SYNC_STALE_LIMIT_MIN" ]; then
+              DISP_CODE=$(curl -sS --retry 3 --retry-delay 5 --max-time 20 -o /dev/null -w "%{http_code}" \
+                -X POST \
+                -H "Authorization: Bearer ${DISCOVERY_WORKFLOW_PAT}" \
+                -H "Accept: application/vnd.github+json" \
+                -H "X-GitHub-Api-Version: 2022-11-28" \
+                -H "Content-Type: application/json" \
+                -d '{"ref":"main","inputs":{"force_restart":"true"}}' \
+                "https://api.github.com/repos/${DISCOVERY_REPO}/actions/workflows/${DISCOVERY_WORKFLOW_FILE}/dispatches" || echo "000")
+              ACTION="zombie_force_restart_tick_${TICK_STALE_MIN}m_sync_${SYNC_STALE_MIN}m_http_${DISP_CODE}"
+            fi
+          fi
+          echo "disc_state=${DISC_STATE} in_prog=${IN_PROG_RUNS} queued=${QUEUED_RUNS} run_age_m=${RUN_AGE_MIN} tick_stale_m=${TICK_STALE_MIN} sync_stale_m=${SYNC_STALE_MIN} holiday_quiet=${HOLIDAY_QUIET} action=${ACTION}"
+
+      - name: Self-Chain Relay (Auto-Continue 24/5 Always-On Session, Never Auto-Disable)
+        if: ${{ !cancelled() }}
+        shell: bash
+        env:
+          GH_WORKFLOW_PAT: ${{ secrets.GH_WORKFLOW_PAT }}
+          CORE_REPO_TOKEN: ${{ secrets.CORE_REPO_TOKEN }}
+          FAST_REPO: ${{ vars.FAST_REPO || secrets.FAST_REPO || 'christianjh01/pusatscan' }}
+          SESSION_MINUTES: ${{ inputs.session_minutes || '300' }}
+          SESSION_START_EPOCH: ${{ env.SESSION_START_EPOCH }}
+        run: |
+          set -euo pipefail
+
+          if [ "${SESSION_MINUTES}" = "0" ]; then
+            echo "relay=skipped_single_cycle"
+            exit 0
+          fi
+
+          NOW_EPOCH=$(date +%s)
+          START_EPOCH="${SESSION_START_EPOCH:-$NOW_EPOCH}"
+          ELAPSED_SEC=$((NOW_EPOCH - START_EPOCH))
+          if [ "$ELAPSED_SEC" -le 300 ]; then
+            echo "relay=skipped_short_session elapsed_sec=${ELAPSED_SEC}"
+            exit 0
+          fi
+
+          NY_TZ_ABBR=$(TZ=America/New_York date '+%Z' 2>/dev/null || echo "")
+          if [ "$NY_TZ_ABBR" = "EST" ] || [ "$NY_TZ_ABBR" = "EDT" ]; then
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(TZ=America/New_York date '+%Y %u %H%M%S %m-%d')"
+          else
+            read -r NY_YEAR NY_DOW NY_HHMMSS NY_MD <<< "$(powershell.exe -NoProfile -Command '$ny=[System.TimeZoneInfo]::ConvertTimeBySystemTimeZoneId([DateTime]::UtcNow,"Eastern Standard Time"); $dow=[int]$ny.DayOfWeek; if($dow -eq 0){$dow=7}; "{0} {1} {2:D2}{3:D2}{4:D2} {5:D2}-{6:D2}" -f $ny.Year,$dow,$ny.Hour,$ny.Minute,$ny.Second,$ny.Month,$ny.Day' | tr -d '\r')"
+          fi
+
+          # Good Friday Computus (Meeus/Jones/Butcher) — pure Bash arithmetic, zero external files
+          _Y="$NY_YEAR"
+          _a=$((_Y % 19)); _b=$((_Y / 100)); _c=$((_Y % 100))
+          _d=$((_b / 4)); _e=$((_b % 4)); _f=$(((_b + 8) / 25)); _g=$(((_b - _f + 1) / 3))
+          _h=$(((19*_a + _b - _d - _g + 15) % 30)); _i=$((_c / 4)); _k=$((_c % 4))
+          _l=$(((32 + 2*_e + 2*_i - _h - _k) % 7)); _m=$(((_a + 11*_h + 22*_l) / 451))
+          _em=$(((_h + _l - 7*_m + 114) / 31)); _ed=$((((_h + _l - 7*_m + 114) % 31) + 1))
+          if [ "$_ed" -gt 2 ]; then GF_MD=$(printf '%02d-%02d' "$_em" "$((_ed - 2))"); else GF_MD=$(printf '%02d-%02d' 3 "$((29 + _ed))"); fi
+
+          MARKET_OPEN="true"
+          if [ "$NY_MD" = "12-25" ] || [ "$NY_MD" = "01-01" ] || [ "$NY_MD" = "$GF_MD" ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-24" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_MD" = "12-31" ] && (( 10#$NY_HHMMSS > 131500 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 6 ]; then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 7 ] && (( 10#$NY_HHMMSS < 170000 )); then
+            MARKET_OPEN="false"
+          elif [ "$NY_DOW" -eq 5 ] && (( 10#$NY_HHMMSS > 171500 )); then
+            MARKET_OPEN="false"
+          fi
+
+          if [ "$MARKET_OPEN" != "true" ]; then
+            echo "relay=skipped_market_closed ny_dow=${NY_DOW} ny_hhmmss=${NY_HHMMSS} elapsed_sec=${ELAPSED_SEC}"
+            exit 0
+          fi
+
+          TOK="${GH_WORKFLOW_PAT:-${CORE_REPO_TOKEN:-}}"
+          if [ -z "$TOK" ]; then
+            echo "relay=skipped_missing_token"
+            exit 0
+          fi
+
+          TARGET_REPO="${FAST_REPO:-${GITHUB_REPOSITORY}}"
+          curl -sS --fail --retry 3 --retry-delay 5 --max-time 20 -o /dev/null \
+            -X POST \
+            -H "Authorization: Bearer ${TOK}" \
+            -H "Accept: application/vnd.github+json" \
+            -H "X-GitHub-Api-Version: 2022-11-28" \
+            -H "Content-Type: application/json" \
+            -d '{"ref":"main","inputs":{"force_restart":"false"}}' \
+            "https://api.github.com/repos/${TARGET_REPO}/actions/workflows/forex-fast-worker.yml/dispatches"
+          echo "relay=dispatched_next_session repo=${TARGET_REPO} elapsed_sec=${ELAPSED_SEC} force_restart=false"
